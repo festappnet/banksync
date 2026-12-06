@@ -80,6 +80,17 @@ Cleanup processes at most 500 rows per category per invocation. Pending and
 quarantined evidence is retained. Existing email recipients are not migrated
 merely by publishing a package.
 
+For a time-limited investigation, configure a seven-day R2 expiration rule for
+the prefix `authenticated-email-archive/` in the private `BACKUPS` bucket.
+Verify the rule before setting `EMAIL_ARCHIVE_BANK_ACCOUNT_ID` to the numeric
+BankSync account ID. With authenticated spooling enabled, the Worker archives
+the original bytes of accepted incoming payment emails for that account under
+`authenticated-email-archive/<account-id>/<digest>`. Find the digest at the end
+of the message's `authenticated_email_spool.r2_key`. The existing versioned
+ingress key encrypts the archive. Recovery ignores the archive prefix. Remove
+the variable to stop collecting new originals. Previously completed emails are
+available only if their originals were retained elsewhere.
+
 ### Monitoring
 
 BankSync runs without a monitoring service. Public `GET /health` exposes coarse

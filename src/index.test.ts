@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { D1Database, D1Result, D1PreparedStatement, Queue, ScheduledEvent, ExecutionContext } from '@cloudflare/workers-types';
 import { resetSchemaCheckCache } from './db';
-import { encryptSecret } from './crypto';
+import { decryptSecret, encryptSecret } from './crypto';
 import type { Env } from './cloudflare';
 import { processEmail as processEmailWithEnvelope } from './cloudflare';
 import type { WebhookQueueMessage } from './queue';
@@ -1971,6 +1971,39 @@ describe('authenticated encrypted email spool',()=>{
     } as unknown as NonNullable<Env['BACKUPS']>;
     return {objects,binding};
   }
+  it.each([true, false])('keeps one encrypted original only for the selected account (%s)', async (selected) => {
+    const {db, sqlite} = operationsDb();
+    const storage = bucket();
+    const {pairingCode, accountId} = await seedFullSetup(db, sqlite);
+    const env = {
+      ...makeEnv(db),
+      AUTHENTICATED_EMAIL_SPOOL: 'on' as const,
+      BACKUPS: storage.binding,
+      EMAIL_ARCHIVE_BANK_ACCOUNT_ID: String(selected ? accountId : accountId + 1),
+    };
+    const raw = buildFioEmail(`${pairingCode}@banksync.festapp.net`);
+
+    await processEmail(makeStream(raw), env);
+    await processEmail(makeStream(raw), env);
+
+    expect(sqlite.prepare('SELECT count(*) AS n FROM transactions').get()).toEqual({n:1});
+    const spool = sqlite.prepare('SELECT state,cipher,r2_key FROM authenticated_email_spool').get() as {
+      state: string;
+      cipher: string | null;
+      r2_key: string;
+    };
+    expect(spool).toMatchObject({state:'completed',cipher:null});
+    expect(storage.objects.size).toBe(selected ? 1 : 0);
+    if (selected) {
+      const [[key, value]] = [...storage.objects] as [[string, string]];
+      expect(key).toBe(`authenticated-email-archive/${accountId}/${spool.r2_key.split('/').pop()}`);
+      expect(value).not.toContain('Test Sender');
+      const {cipher, keyVersion} = JSON.parse(value);
+      const original = JSON.parse(await decryptSecret(cipher, keyVersion, env));
+      expect(Buffer.from(original.bytesBase64, 'base64').toString('utf8')).toBe(raw);
+    }
+    sqlite.close();
+  });
   it.each([[13,true],[13,false],[14,true],[14,false]] as const)('completes Air Bank blocked-funds notices on schema %i with registered account=%s without a payment',async(version,registered)=>{
     const {db,sqlite}=operationsDb(version);const queueSend=vi.fn();const env=makeEnv(db,queueSend);const storage=bucket();
     env.AUTHENTICATED_EMAIL_SPOOL='on';env.BACKUPS=storage.binding;
@@ -2099,7 +2132,8 @@ Kód transakce: 123456789012`;
   });
   it('does not spool unauthenticated messages',async()=>{
     const {db,sqlite}=makeTestDb();const env=makeEnv(db);const storage=bucket();env.AUTHENTICATED_EMAIL_SPOOL='on';env.BACKUPS=storage.binding;
-    const {pairingCode}=await seedFullSetup(db,sqlite);
+    const {pairingCode,accountId}=await seedFullSetup(db,sqlite);
+    env.EMAIL_ARCHIVE_BANK_ACCOUNT_ID=String(accountId);
     await processEmail(makeStream(buildFioEmail(`${pairingCode}@banksync.festapp.net`).replace('dmarc=pass','dmarc=fail').replace('dkim=pass','dkim=fail')),env);
     expect(storage.objects.size).toBe(0);expect(sqlite.prepare('SELECT count(*) AS n FROM transactions').get()).toEqual({n:0});
   });
