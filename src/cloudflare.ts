@@ -135,6 +135,8 @@ export interface Env extends VersionedSecretEnv {
   EMAIL_AUTHSERV_ID?: string;
   /** Explicit capability for the shared encrypted authenticated ingress spool. */
   AUTHENTICATED_EMAIL_SPOOL?: 'on';
+  /** One BankSync account whose authenticated incoming payment mail can be archived. */
+  EMAIL_ARCHIVE_BANK_ACCOUNT_ID?: string;
   /** Exact comma-separated callback hostnames allowed in production. */
   CALLBACK_HOST_ALLOWLIST?: string;
   /** Active application-layer backup key version. */
@@ -165,6 +167,21 @@ function cfRoutingConfig(env: Env): import('./cf_routing').CfRoutingConfig {
 
 // ---- shared email processing logic (also called from /__test/email) ----
 
+const EMAIL_SPOOL_PREFIX = 'authenticated-email-pending/';
+
+async function putAuthenticatedEmail(bucket: R2Bucket, key: string, value: string): Promise<void> {
+  // An error may follow a successful write. Preserve the first copy on retries.
+  for (const delay of [125, 500, 0]) {
+    try {
+      await bucket.put(key, value, {onlyIf: {etagDoesNotMatch: '*'}});
+      return;
+    } catch (error) {
+      if (!delay || !(error instanceof Error) || !/\((10001|10043)\)$/.test(error.message)) throw error;
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+}
+
 export async function processEmail(
   rawStream: ReadableStream<Uint8Array>,
   env: Env,
@@ -187,6 +204,7 @@ export async function processEmail(
   const bytesBase64=btoa(binary);
   const rawMime = new TextDecoder().decode(rawBytes);
   let r2SpoolKey:string|undefined;
+  let encryptedEmail: string | undefined;
 
   try {
     // Step 1: extract MIME
@@ -219,20 +237,9 @@ export async function processEmail(
     if(env.AUTHENTICATED_EMAIL_SPOOL==='on') {
       if(!env.BACKUPS) throw new Error('authenticated_spool_binding_required');
       const encrypted=await encryptSecret(JSON.stringify({bytesBase64,envelope}),env);
-      r2SpoolKey=`authenticated-email-pending/${await sha256Hex(`${identity.recipient}:${bytesBase64}`)}`;
-      const payload=JSON.stringify(encrypted);
-      // A lost response can follow a successful write. Preserve the first copy
-      // of this authenticated message when another delivery or retry already stored it.
-      const condition={onlyIf:{etagDoesNotMatch:'*'}};
-      for(const retryDelayMs of [125,500,0]) {
-        try {
-          await env.BACKUPS.put(r2SpoolKey,payload,condition);
-          break;
-        } catch(error) {
-          if(!retryDelayMs||!(error instanceof Error)||!/\((10001|10043)\)$/.test(error.message)) throw error;
-          await new Promise(resolve=>setTimeout(resolve,retryDelayMs));
-        }
-      }
+      r2SpoolKey=`${EMAIL_SPOOL_PREFIX}${await sha256Hex(`${identity.recipient}:${bytesBase64}`)}`;
+      encryptedEmail = JSON.stringify(encrypted);
+      await putAuthenticatedEmail(env.BACKUPS, r2SpoolKey, encryptedEmail);
     }
 
     if(await recoveryMaintenanceEnabled(env.DB)) {
@@ -302,6 +309,11 @@ export async function processEmail(
     // Step 9: insert transaction (outcome.kind === 'insert')
     const acct = outcome.account;
     if (!outcome.parsed.date) throw new Error('email_missing_bank_date');
+    if (r2SpoolKey && encryptedEmail && env.BACKUPS && env.EMAIL_ARCHIVE_BANK_ACCOUNT_ID === String(acct.id)
+        && outcome.parsed.amount_cents > 0) {
+      const archiveKey = `authenticated-email-archive/${acct.id}/${r2SpoolKey.slice(EMAIL_SPOOL_PREFIX.length)}`;
+      await putAuthenticatedEmail(env.BACKUPS, archiveKey, encryptedEmail);
+    }
     let result;
     try {
       result = await insertTransaction(env.DB, {
@@ -1686,7 +1698,7 @@ export default {
       const recoverySchema = await env.DB.prepare("SELECT value FROM schema_meta WHERE key='version'").first<{value:string}>();
       if(env.AUTHENTICATED_EMAIL_SPOOL==='on' && env.BACKUPS) {
         const cursor=await env.DB.prepare("SELECT value FROM schema_meta WHERE key='email_spool_cursor'").first<{value:string}>();
-        const page=await env.BACKUPS.list({prefix:'authenticated-email-pending/',limit:10,...(cursor?.value ? {cursor:cursor.value} : {})});
+        const page=await env.BACKUPS.list({prefix:EMAIL_SPOOL_PREFIX,limit:10,...(cursor?.value ? {cursor:cursor.value} : {})});
         for(const object of page.objects) {
           try {
             if(schemaCapabilities(recoverySchema?.value).recovery) {
