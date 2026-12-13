@@ -143,7 +143,6 @@ async function recoverPeriods(db:D1Database,input:{group:Awaited<ReturnType<type
   else {
     const now=new Date(),earliest=fioHistoryStart(now);
     if(isFioCalendarDate(batch.from_date) && batch.from_date<earliest) {
-      const coveredThrough=fioHistoryDateDaysAgo(1,new Date(earliest));
       const ids=group.aliases.map(alias=>alias.id);
       const changed=await db.prepare(`UPDATE bank_recovery_batches SET from_date=?
         WHERE id=? AND from_date=? AND to_date>=? AND credential_generation=?
@@ -152,7 +151,7 @@ async function recoverPeriods(db:D1Database,input:{group:Awaited<ReturnType<type
             AND api_backfill_done=1 AND api_token_hash=?
             AND api_reconciled_through=date(api_reconciled_through,'+0 days')
             AND api_reconciled_through BETWEEN ? AND ?)=? AND ${guard}`)
-        .bind(earliest,batch.id,batch.from_date,earliest,group.generation,...ids,group.hash,coveredThrough,
+        .bind(earliest,batch.id,batch.from_date,earliest,group.generation,...ids,group.hash,earliest,
           fioHistoryDateDaysAgo(0,now),ids.length,...values).run();
       if(changed.meta.changes!==1) throw new FioHistoryWindowExpired();
       batch.from_date=earliest;

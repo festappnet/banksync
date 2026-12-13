@@ -59,7 +59,7 @@ describe('durable Fio delta recovery protocol',()=>{
   it('repairs an initialized no-ID reset using the oldest covered alias, retrying a lost response before /last',async()=>{
     const {sqlite,run,unlock}=await fixture(0);
     sqlite.exec(`UPDATE fio_poll_cursors SET initialized=1,bootstrap_from_date=date('now','-93 days'),last_success_at=datetime('now');
-      UPDATE bank_accounts SET api_reconciled_through=date('now',CASE id WHEN 1 THEN '-1 day' ELSE '-90 days' END);
+      UPDATE bank_accounts SET api_reconciled_through=date('now',CASE id WHEN 1 THEN '-1 day' ELSE '-89 days' END);
       INSERT INTO bank_recovery_batches(id,bank_account_id,from_date,to_date,state,poll_kind,credential_hash,credential_generation,recovery_stage)
       VALUES('stuck',1,date('now','-93 days'),date('now','-1 day'),'fetching','last','hash','generation','resetting')`);
     const fetch=vi.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce(new Response('')).mockResolvedValueOnce(response());
@@ -86,7 +86,7 @@ describe('durable Fio delta recovery protocol',()=>{
     expect(sqlite.prepare('SELECT last_committed_movement_id,bootstrap_from_date FROM fio_poll_cursors').get())
       .toEqual({last_committed_movement_id:null,bootstrap_from_date:fioHistoryDateDaysAgo(4)});
   });
-  it.each(["api_reconciled_through=NULL","api_reconciled_through=date('now','-91 days')","api_backfill_done=0",
+  it.each(["api_reconciled_through=NULL","api_reconciled_through=date('now','-90 days')","api_backfill_done=0",
     "api_token_hash='different'","api_reconciled_through='invalid'"])('blocks an unproven alias without a bank request (%s)',async change=>{
     const {sqlite,run}=await fixture();
     sqlite.exec(`UPDATE fio_poll_cursors SET bootstrap_from_date=date('now','-93 days');

@@ -64,7 +64,7 @@ export async function recoverFioDelta(db:D1Database,input:FioDeltaInput):Promise
           SELECT max(date(min(api_reconciled_through),'-3 days'),?) AS start FROM bank_accounts
           WHERE id IN (${ids.map(()=>'?').join(',')}) AND api_backfill_done=1 AND api_token_hash=?
             AND api_reconciled_through=date(api_reconciled_through,'+0 days') AND api_reconciled_through<=?
-          HAVING count(*)=? AND min(api_reconciled_through)>=date(?,'-1 day')
+          HAVING count(*)=? AND min(api_reconciled_through)>=?
         ) UPDATE bank_recovery_batches SET recovery_stage='resetting',cursor_before=NULL,
           from_date=(SELECT start FROM coverage),to_date=?
         WHERE id=? AND credential_generation=? AND poll_kind='last' AND state='fetching' AND cipher IS NULL
