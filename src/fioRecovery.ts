@@ -4,6 +4,7 @@ import type {ApiFetchAccount} from './types';
 import {decryptSecret,encryptSecret,type VersionedSecretEnv} from './crypto';
 import {sha256Hex} from './idempotency';
 import {fetchFioStatement,FioReceivingAccountMismatch,mapFioTransaction,type FioProxyConfig,type FioStatement} from './fio';
+import {FioHistoryWindowExpired,fioHistoryDateDaysAgo,fioHistoryStart,isFioCalendarDate,requireFioHistoryWindow} from './fioHistoryWindow';
 import {withBankPollLease,normalizedBankAccount,type BankPollLease} from './bankPollLease';
 import {recoverFioDelta,type FioRecoveryAlias} from './fioDeltaRecovery';
 import {recoverBankAccount} from './bankRecovery';
@@ -14,7 +15,6 @@ interface AliasRow {
 }
 interface CursorRow {receiving_account:string;generation:string;initialized:number}
 interface PeriodBatch {id:string;from_date:string;to_date:string;cipher:string|null;key_version:number|null;credential_generation:string}
-const DAY=86400000;
 
 /** Discover the real credential group, including legacy NULL digests. Digests
  * are backfilled only while the encrypted credential still matches the read.
@@ -98,7 +98,7 @@ export async function recoverFioAccount(db:D1Database,requested:ApiFetchAccount,
       const updated=await db.prepare(`UPDATE fio_poll_cursors SET generation=?,initialized=0 WHERE credential_hash=? AND ${guard}`).bind(group.generation,group.hash,...values).run();
       if(updated.meta.changes!==1) throw new Error('bank_poll_lease_lost');
     }
-    const today=new Date().toISOString().slice(0,10);
+    const now=new Date(),today=fioHistoryDateDaysAgo(0,now),earliest=fioHistoryStart(now);
     const period=await db.prepare(`SELECT id,from_date,to_date,cipher,key_version,credential_generation FROM bank_recovery_batches
       WHERE credential_hash=? AND poll_kind='periods' AND state<>'completed' AND recovery_stage<>'quarantined' ORDER BY created_at,id LIMIT 1`)
       .bind(group.hash).first<PeriodBatch>();
@@ -110,10 +110,16 @@ export async function recoverFioAccount(db:D1Database,requested:ApiFetchAccount,
     const needsBootstrap=!cursor||needsHistory;
     const needsDaily=group.aliases.some(alias=>(alias.api_reconciled_through??'')<today);
     if(period || (!delta && (needsBootstrap||needsDaily))) {
-      if(!period && group.aliases.some(alias=>alias.api_reconciled_through!==null && Date.parse(today)-Date.parse(alias.api_reconciled_through)>86*DAY)) throw new Error('recovery_window_requires_bank_unlock');
-      const start=needsHistory ? new Date(Date.parse(today)-89*DAY).toISOString().slice(0,10)
-        : new Date(Math.min(...group.aliases.map(alias=>Date.parse(alias.api_reconciled_through!)))-3*DAY).toISOString().slice(0,10);
-      if(!period && Date.parse(today)-Date.parse(start)>89*DAY) throw new Error('recovery_window_requires_bank_unlock');
+      let start=earliest;
+      if(!period) {
+        const checkpoints=group.aliases.flatMap(alias=>alias.api_reconciled_through===null?[]:[alias.api_reconciled_through]);
+        for(const checkpoint of checkpoints) requireFioHistoryWindow(checkpoint,today,now);
+        if(!needsHistory) {
+          const oldestCheckpoint=checkpoints.reduce((a,b)=>a<b?a:b);
+          const overlap=fioHistoryDateDaysAgo(3,new Date(oldestCheckpoint));
+          start=overlap<earliest?earliest:overlap;
+        }
+      }
       return recoverPeriods(db,{group,lease,guard,values,existing:period,start,today,env,proxy,importStatement});
     }
     return recoverFioDelta(db,{credentialHash:group.hash,generation:group.generation,token:group.token,aliases,lease,env,proxy,importStatement});
@@ -135,6 +141,21 @@ async function recoverPeriods(db:D1Database,input:{group:Awaited<ReturnType<type
   let statement:FioStatement;
   if(batch.cipher!==null && batch.key_version!==null) statement=JSON.parse(await decryptSecret(batch.cipher,batch.key_version,input.env));
   else {
+    const now=new Date(),earliest=fioHistoryStart(now);
+    if(isFioCalendarDate(batch.from_date) && batch.from_date<earliest) {
+      const ids=group.aliases.map(alias=>alias.id);
+      const changed=await db.prepare(`UPDATE bank_recovery_batches SET from_date=?
+        WHERE id=? AND from_date=? AND to_date>=? AND credential_generation=?
+          AND state='fetching' AND recovery_stage='fetching' AND cipher IS NULL AND key_version IS NULL
+          AND (SELECT count(*) FROM bank_accounts WHERE id IN (${ids.map(()=>'?').join(',')})
+            AND api_backfill_done=1 AND api_token_hash=?
+            AND api_reconciled_through=date(api_reconciled_through,'+0 days')
+            AND api_reconciled_through BETWEEN ? AND ?)=? AND ${guard}`)
+        .bind(earliest,batch.id,batch.from_date,earliest,group.generation,...ids,group.hash,earliest,
+          fioHistoryDateDaysAgo(0,now),ids.length,...values).run();
+      if(changed.meta.changes!==1) throw new FioHistoryWindowExpired();
+      batch.from_date=earliest;
+    }
     statement=await fetchFioStatement(group.token,batch.from_date,batch.to_date,input.proxy);
     await lease.renew();
     const encrypted=await encryptSecret(JSON.stringify(statement),input.env);

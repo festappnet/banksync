@@ -984,7 +984,7 @@ describe('admin POST /bank-accounts', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it('after pointer setup interval, Fio sync fetches last without setting pointer again and keeps backfill silent', async () => {
+  it('after pointer setup interval, Fio sync fetches a bounded period and keeps backfill silent', async () => {
     const { db, sqlite } = makeTestDb();
     const queueSend = vi.fn().mockResolvedValue(undefined);
     const env = { ...makeEnv(db, queueSend), FIO_MIN_INTERVAL_S: '30' };
@@ -1026,7 +1026,7 @@ describe('admin POST /bank-accounts', () => {
     expect(typeof secondBody.api_last_fetch_at).toBe('string');
     expect(typeof secondBody.api_last_success_at).toBe('string');
     expect(String(fetchMock.mock.calls[0]![0])).toContain('/set-last-date/');
-    expect(String(fetchMock.mock.calls[1]![0])).toContain('/last/');
+    expect(String(fetchMock.mock.calls[1]![0])).toContain('/periods/');
     expect(fetchMock.mock.calls.map(c => String(c[0])).filter(url => url.includes('/set-last-date/'))).toHaveLength(1);
     expect(queueSend).not.toHaveBeenCalled();
     const row = sqlite.prepare(`SELECT api_backfill_done FROM bank_accounts WHERE id = ?`).get(created.id) as { api_backfill_done: number };
@@ -1361,7 +1361,7 @@ describe('scheduled() retention cron', () => {
     await worker.scheduled!(minutelyEvent, env, fakeCtx);
 
     expect(fetchMock).toHaveBeenCalledOnce();
-    expect(String(fetchMock.mock.calls[0]![0])).toContain('/last/');
+    expect(String(fetchMock.mock.calls[0]![0])).toContain('/periods/');
     const parseLogCount = (sqlite.prepare(`SELECT COUNT(*) c FROM parse_log`).get() as { c: number }).c;
     expect(parseLogCount).toBe(1);
     const account = sqlite.prepare(`SELECT api_last_success_at FROM bank_accounts WHERE id = ?`).get(created.id) as { api_last_success_at: string | null };
@@ -1431,7 +1431,7 @@ describe('scheduled() retention cron', () => {
     await worker.queue!(batch, env, fakeCtx);
 
     expect(fetchMock).toHaveBeenCalledOnce();
-    expect(String(fetchMock.mock.calls[0]![0])).toContain('/last/');
+    expect(String(fetchMock.mock.calls[0]![0])).toContain('/periods/');
     expect(apiQueueSend).not.toHaveBeenCalled();
     expect(ack).toHaveBeenCalledOnce();
     expect(retry).not.toHaveBeenCalled();

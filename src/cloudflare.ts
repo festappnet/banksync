@@ -94,7 +94,8 @@ import {
 } from './webhookDelivery';
 import { recoverBankAccount } from './bankRecovery';
 import {recoverFioAccount} from './fioRecovery';
-import { fetchNewTransactions, FioRateLimited, FioTransientFailure, FioTokenInvalidOrInactive, FioReceivingAccountMismatch, mapFioTransaction, setFioPointer } from './fio';
+import { fetchFioTransactionsInWindow, FioRateLimited, FioTransientFailure, FioTokenInvalidOrInactive, FioReceivingAccountMismatch, mapFioTransaction, setFioPointer } from './fio';
+import {FioHistoryWindowExpired, FIO_HISTORY_LOOKBACK_DAYS, fioHistoryDateDaysAgo, fioHistoryStart, requireFioHistoryWindow} from './fioHistoryWindow';
 import type { ApiFetchAccount, BankAccount, Transaction } from './types';
 import type { GenericSchema, InferOutput } from 'valibot';
 
@@ -431,12 +432,6 @@ function tokenPrefix(token: string): string {
   return token.slice(0, 6);
 }
 
-function yyyyMmDdDaysAgo(days: number): string {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() - days);
-  return d.toISOString().slice(0, 10);
-}
-
 interface BankApiSyncResult {
   bank_account_id: number;
   provider: string;
@@ -503,12 +498,12 @@ async function runBankApiSync(env: Env, account: ApiFetchAccount): Promise<BankA
     const token = await decryptSecret(account.api_token_cipher, account.api_token_key_ver, env);
     if (isBackfill && account.api_last_success_at === null) {
       await markBankAccountApiFetchStarted(env.DB, account.id);
-      await setFioPointer(token, yyyyMmDdDaysAgo(90), fioProxyConfig(env));
+      await setFioPointer(token, fioHistoryStart(), fioProxyConfig(env));
       await markBankAccountApiPointerSet(env.DB, account.id);
       await writeEvent(env.DB, {
         event_type: 'api_pointer_set',
         bank_account_id: account.id,
-        detail: { provider: account.account_type, backfill_days: 90 },
+        detail: { provider: account.account_type, backfill_days: FIO_HISTORY_LOOKBACK_DAYS },
       });
       return {
         bank_account_id: account.id,
@@ -524,7 +519,13 @@ async function runBankApiSync(env: Env, account: ApiFetchAccount): Promise<BankA
     }
 
     await markBankAccountApiFetchStarted(env.DB, account.id);
-    const raw = await fetchNewTransactions(token, fioProxyConfig(env));
+    const now = new Date();
+    const today = fioHistoryDateDaysAgo(0, now);
+    const earliest = fioHistoryStart(now);
+    const checkpoint = isBackfill ? undefined : account.api_last_success_at?.slice(0, 10);
+    if (checkpoint) requireFioHistoryWindow(checkpoint, today, now);
+    const overlap = checkpoint ? fioHistoryDateDaysAgo(3, new Date(checkpoint)) : earliest;
+    const raw = await fetchFioTransactionsInWindow(token, overlap < earliest ? earliest : overlap, today, fioProxyConfig(env));
     let inserted = 0;
     let skippedDuplicate = 0;
     let skippedOutgoing = 0;
@@ -595,7 +596,7 @@ async function runBankApiSync(env: Env, account: ApiFetchAccount): Promise<BankA
     };
   } catch (err) {
     if(durableCursor && err instanceof Error && err.message==='bank_poll_busy') return {bank_account_id:account.id,provider:account.account_type,inserted:0,skipped_duplicate:0,skipped_outgoing:0,parse_errors:0,queued_webhooks:0,backfill:isBackfill,deferred:true};
-    await markBankAccountApiFetchFailure(env.DB, account.id, (err instanceof FioTokenInvalidOrInactive || err instanceof FioReceivingAccountMismatch) ? err.code : String(err), err);
+    await markBankAccountApiFetchFailure(env.DB, account.id, (err instanceof FioTokenInvalidOrInactive || err instanceof FioReceivingAccountMismatch || err instanceof FioHistoryWindowExpired) ? err.code : String(err), err);
     if (err instanceof FioRateLimited) {
       await writeEvent(env.DB, {
         event_type: 'api_rate_limited',
@@ -1247,6 +1248,9 @@ async function dispatch(
       }
       if (err instanceof FioTokenInvalidOrInactive) {
         return jsonResponse({ error: err.code, bank_http_status: err.status }, 422);
+      }
+      if (err instanceof FioHistoryWindowExpired) {
+        return jsonResponse({ error: err.code }, 409);
       }
       if (err instanceof FioRateLimited || err instanceof FioTransientFailure) {
         logError('fio_api_manual_sync_failed', err, { bank_account_id: id });

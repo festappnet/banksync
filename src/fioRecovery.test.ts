@@ -5,6 +5,7 @@ import {encryptSecret} from './crypto';
 import {findBankAccountApiMaterials,setBankAccountApiToken} from './db';
 import {sha256Hex} from './idempotency';
 import {readOperationsProbe} from './operationsProbe';
+import {fioHistoryStart} from './fioHistoryWindow';
 const env={ENCRYPTION_KEY_VERSION:'1',ENCRYPTION_KEY_V1:btoa('a'.repeat(32))};
 afterEach(()=>vi.unstubAllGlobals());
 function response(ids=['101'],marker:string|null=null,end:string|null='101') {
@@ -131,5 +132,23 @@ describe.each([13,14])('canonical credential-wide Fio polling on schema %i',(ver
   it('refuses to silently truncate a long unresolved reconciliation gap',async()=>{
     const {sqlite,run}=await fixture(version);sqlite.exec("UPDATE bank_accounts SET api_backfill_done=1,api_reconciled_through=date('now','-100 days')");
     const fetch=vi.fn();vi.stubGlobal('fetch',fetch);await expect(run()).rejects.toThrow('recovery_window_requires_bank_unlock');expect(fetch).not.toHaveBeenCalled();
+  });
+  it.each([true,false])('retries an expired periods intent only with coverage for every alias (%s)',async(covered)=>{
+    const {sqlite,run,unlock}=await fixture(version);
+    const fetch=vi.fn().mockRejectedValueOnce(new Error('lost periods response')).mockImplementation(()=>Promise.resolve(response()));
+    vi.stubGlobal('fetch',fetch);
+    await expect(run()).rejects.toThrow('lost periods response');
+    sqlite.exec("UPDATE bank_recovery_batches SET from_date=date('now','-93 days')");
+    sqlite.exec("UPDATE bank_accounts SET api_backfill_done=1,api_reconciled_through=date('now','-1 day')");
+    if(!covered) sqlite.exec("UPDATE bank_accounts SET api_backfill_done=0,api_reconciled_through=NULL WHERE id=2");
+    unlock();
+    if(!covered) {
+      await expect(run()).rejects.toThrow('recovery_window_requires_bank_unlock');
+      expect(fetch).toHaveBeenCalledTimes(1);
+      return;
+    }
+    await run();
+    expect(fetch.mock.calls[1]![0]).toContain(`/periods/synthetic-token/${fioHistoryStart()}/`);
+    expect(sqlite.prepare('SELECT state,from_date FROM bank_recovery_batches').get()).toEqual({state:'completed',from_date:fioHistoryStart()});
   });
 });

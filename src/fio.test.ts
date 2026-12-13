@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { fetchNewTransactions, FioRateLimited, FioTransientFailure, FioTokenInvalidOrInactive, mapFioTransaction, setFioPointer, type FioTransaction } from './fio';
+import { fetchFioStatement, fetchNewTransactions, FioRateLimited, FioTransientFailure, FioTokenInvalidOrInactive, mapFioTransaction, setFioPointer, type FioTransaction } from './fio';
+import {fioHistoryStart} from './fioHistoryWindow';
 
 function fioTx(overrides: Partial<FioTransaction> = {}): FioTransaction {
   return {
@@ -96,8 +97,26 @@ describe('Fio API client', () => {
 
   it('setFioPointer calls date endpoint', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('ok', { status: 200 })));
-    await setFioPointer('token-123', '2026-02-07');
-    expect(fetch).toHaveBeenCalledWith('https://fioapi.fio.cz/v1/rest/set-last-date/token-123/2026-02-07/', expect.objectContaining({signal:expect.any(AbortSignal)}));
+    const earliest = fioHistoryStart();
+    await setFioPointer('token-123', earliest);
+    expect(fetch).toHaveBeenCalledWith(`https://fioapi.fio.cz/v1/rest/set-last-date/token-123/${earliest}/`, expect.objectContaining({signal:expect.any(AbortSignal)}));
+  });
+
+  it('rejects old or invalid dates before either route can contact Fio', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T23:59:59Z'));
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const proxy = {url:'https://relay.example/fio',secret:'test-secret'};
+    try {
+      await expect(setFioPointer('token', '2026-09-14')).rejects.toThrow('recovery_window_requires_bank_unlock');
+      await expect(setFioPointer('token', '2026-11-31')).rejects.toThrow('invalid_fio_pointer_date');
+      await expect(fetchFioStatement('token', '2026-09-11', '2026-09-12', proxy)).rejects.toThrow('recovery_window_requires_bank_unlock');
+      await expect(fetchFioStatement('token', '2026-12-13', '2026-12-14')).rejects.toThrow('unbounded_statement_window');
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   const PROXY = { url: 'https://supabase.example/functions/v1/fio-proxy', secret: 's3cr3t' };
@@ -122,11 +141,12 @@ describe('Fio API client', () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
 
-    await setFioPointer('token-123', '2026-02-07', PROXY);
+    const earliest = fioHistoryStart();
+    await setFioPointer('token-123', earliest, PROXY);
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(url).toBe(PROXY.url);
     expect(init.method).toBe('POST');
-    expect(JSON.parse(init.body)).toEqual({ op: 'set-last-date', token: 'token-123', date: '2026-02-07' });
+    expect(JSON.parse(init.body)).toEqual({ op: 'set-last-date', token: 'token-123', date: earliest });
   });
 
   it('proxy-forwarded Fio 525 still surfaces as transient failure (the incident path)', async () => {

@@ -1,3 +1,4 @@
+import {FioHistoryWindowExpired,fioHistoryStart,isFioCalendarDate,requireFioHistoryWindow} from './fioHistoryWindow';
 import {RECOVERY_WRITES_ALLOWED} from './recoveryMaintenance';
 import type {D1Database} from '@cloudflare/workers-types';
 import {decryptSecret,encryptSecret,type VersionedSecretEnv} from './crypto';
@@ -45,17 +46,60 @@ export async function recoverFioDelta(db:D1Database,input:FioDeltaInput):Promise
       SELECT ?,?,?,date('now'),'fetching','last',?,?,?,? WHERE ${guard}`)
       .bind(batch.id,input.aliases[0]!.id,cursor.bootstrap_from_date,input.credentialHash,input.generation,batch.cursor_before,batch.recovery_stage,...guardValues).run();
   }
-  if(batch.cipher===null && (batch.recovery_stage==='reset_required'||batch.recovery_stage==='resetting'||
+  // Empty /last responses do not advance the bank's pointer. Even a healthy
+  // account can outlive its bootstrap, and a saved response needs no bank call.
+  const now=new Date(),today=now.toISOString().slice(0,10),oldest=fioHistoryStart(now);
+  const anchor=cursor.bootstrap_from_date;
+  const expired=!isFioCalendarDate(anchor) || anchor<oldest || anchor>today;
+  if(batch.cipher===null && (expired || batch.recovery_stage==='reset_required'||batch.recovery_stage==='resetting'||
     (existed && batch.recovery_stage.startsWith('fetching')))) {
-    await write("UPDATE bank_recovery_batches SET recovery_stage='resetting' WHERE id=? AND state<>'completed'",[batch.id]);
-    if(batch.cursor_before!==null) await setFioPointerById(input.token,batch.cursor_before,input.proxy);
-    else {
-      if(Date.parse(new Date().toISOString().slice(0,10))-Date.parse(cursor.bootstrap_from_date)>89*86400000) throw new Error('recovery_window_requires_bank_unlock');
-      await setFioPointer(input.token,cursor.bootstrap_from_date,input.proxy);
+    let resetDate=anchor;
+    if(expired) {
+      // The durable checkpoints survive pruning of completed periods batches.
+      // Keep the daily reconciliation overlap for the least advanced alias.
+      // Fence the plan and coverage check together before touching Fio. A lost
+      // response leaves the stale cursor and a retryable date reset, never /last.
+      const ids=input.aliases.map(alias=>alias.id);
+      const plan=await db.prepare(`WITH coverage AS (
+          SELECT max(date(min(api_reconciled_through),'-3 days'),?) AS start FROM bank_accounts
+          WHERE id IN (${ids.map(()=>'?').join(',')}) AND api_backfill_done=1 AND api_token_hash=?
+            AND api_reconciled_through=date(api_reconciled_through,'+0 days') AND api_reconciled_through<=?
+          HAVING count(*)=? AND min(api_reconciled_through)>=?
+        ) UPDATE bank_recovery_batches SET recovery_stage='resetting',cursor_before=NULL,
+          from_date=(SELECT start FROM coverage),to_date=?
+        WHERE id=? AND credential_generation=? AND poll_kind='last' AND state='fetching' AND cipher IS NULL
+          AND (SELECT start FROM coverage)>=? AND ${guard}
+        RETURNING from_date`).bind(oldest,...ids,input.credentialHash,today,ids.length,oldest,today,batch.id,input.generation,oldest,...guardValues)
+        .first<{from_date:string}>();
+      if(!plan) throw new FioHistoryWindowExpired();
+      resetDate=plan.from_date;
+    } else {
+      await write("UPDATE bank_recovery_batches SET recovery_stage='resetting' WHERE id=? AND state<>'completed'",[batch.id]);
     }
+    if(!expired && batch.cursor_before!==null) {
+      requireFioHistoryWindow(anchor,anchor);
+      await setFioPointerById(input.token,batch.cursor_before,input.proxy);
+    }
+    else await setFioPointer(input.token,resetDate,input.proxy);
     await input.lease.renew();
-    await write('UPDATE bank_recovery_batches SET recovery_stage=? WHERE id=? AND state<>\'completed\'',
-      [batch.cursor_before===null?'ready_after_date_reset':'ready',batch.id]);
+    if(expired) {
+      // Only a successful bank reset replaces the old proof. An empty /last
+      // must not resurrect an ID from before the new date.
+      const results=await db.batch([
+        db.prepare(`UPDATE bank_recovery_batches SET recovery_stage='ready_after_date_reset'
+          WHERE id=? AND recovery_stage='resetting' AND from_date=? AND state='fetching' AND ${guard}`)
+          .bind(batch.id,resetDate,...guardValues),
+        db.prepare(`UPDATE fio_poll_cursors SET bootstrap_from_date=?,initialized=0,
+          last_committed_movement_id=NULL,last_reported_movement_id=NULL,last_batch_ids='[]'
+          WHERE credential_hash=? AND EXISTS (SELECT 1 FROM bank_recovery_batches
+            WHERE id=? AND recovery_stage='ready_after_date_reset' AND from_date=?) AND ${guard}`)
+          .bind(resetDate,input.credentialHash,batch.id,resetDate,...guardValues),
+      ]);
+      if(results.some(result=>result.meta.changes!==1)) throw new Error('bank_poll_lease_lost');
+    } else {
+      await write("UPDATE bank_recovery_batches SET recovery_stage=? WHERE id=? AND state<>'completed'",
+        [batch.cursor_before!==null?'ready':'ready_after_date_reset',batch.id]);
+    }
     return {inserted:0,skipped:0,deferred:true};
   }
   let statement:FioStatement;
@@ -64,6 +108,7 @@ export async function recoverFioDelta(db:D1Database,input:FioDeltaInput):Promise
   else {
     await write('UPDATE bank_recovery_batches SET recovery_stage=? WHERE id=? AND state<>\'completed\'',
       [afterDateReset?'fetching_after_date_reset':'fetching',batch.id]);
+    requireFioHistoryWindow(anchor,anchor);
     statement=await fetchFioDelta(input.token,input.proxy);
     await input.lease.renew();
     const encrypted=await encryptSecret(JSON.stringify(statement),input.env);

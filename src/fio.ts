@@ -1,5 +1,6 @@
 import type { Transaction } from './types';
 import { normalizeCurrency, decimalToCents } from './normalize';
+import {fioHistoryDateDaysAgo, isFioCalendarDate, requireFioHistoryWindow} from './fioHistoryWindow';
 
 const FIO_BASE = 'https://fioapi.fio.cz/v1/rest';
 
@@ -138,6 +139,14 @@ async function ensureFioResponse(res: Response, proxy?: FioProxyConfig): Promise
 export async function fetchNewTransactions(token: string, proxy?: FioProxyConfig): Promise<FioTransaction[]> {
   const res = await fioRequest('transactions', token, `${endpoint('last', token)}/transactions.json`, proxy);
   await ensureFioResponse(res, proxy);
+  return readFioRows(res);
+}
+
+export async function fetchFioTransactionsInWindow(token: string, from: string, to: string, proxy?: FioProxyConfig): Promise<FioTransaction[]> {
+  return readFioRows(await requestFioStatementWindow(token, from, to, proxy));
+}
+
+async function readFioRows(res: Response): Promise<FioTransaction[]> {
   const json = await res.json() as {
     accountStatement?: {
       transactionList?: {
@@ -150,9 +159,10 @@ export async function fetchNewTransactions(token: string, proxy?: FioProxyConfig
 }
 
 export async function setFioPointer(token: string, yyyyMmDd: string, proxy?: FioProxyConfig): Promise<void> {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(yyyyMmDd)) {
+  if (!isFioCalendarDate(yyyyMmDd)) {
     throw new Error('invalid_fio_pointer_date');
   }
+  requireFioHistoryWindow(yyyyMmDd, fioHistoryDateDaysAgo(0));
   const res = await fioRequest('set-last-date', token, `${endpoint('set-last-date', token)}/${yyyyMmDd}/`, proxy, yyyyMmDd);
   await ensureFioResponse(res, proxy);
 }
@@ -310,9 +320,12 @@ export function mapFioTransaction(raw: FioTransaction): Omit<Transaction, 'id' |
 export async function fetchFioStatement(token: string, from: string, to: string, proxy?: FioProxyConfig): Promise<{
   info: Record<string, unknown>; transactions: FioTransaction[];
 }> {
-  for (const date of [from,to]) if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date))) throw new Error('invalid_statement_window');
-  if (from > to || Date.parse(to)-Date.parse(from) > 90*86400000) throw new Error('unbounded_statement_window');
+  return readFioStatement(await requestFioStatementWindow(token, from, to, proxy), 'periods', proxy);
+}
+
+async function requestFioStatementWindow(token: string, from: string, to: string, proxy?: FioProxyConfig): Promise<Response> {
+  requireFioHistoryWindow(from, to);
   const response = await fioRequest('periods',token,`${endpoint('periods',token)}/${from}/${to}/transactions.json`,proxy,from,to);
   await ensureFioResponse(response, proxy);
-  return readFioStatement(response,'periods',proxy);
+  return response;
 }
