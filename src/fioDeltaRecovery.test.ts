@@ -1,4 +1,5 @@
 import {describe,it,expect,vi,afterEach} from 'vitest';
+import {fioHistoryDateDaysAgo} from './fioHistoryWindow';
 import {operationsDb} from './operationsTestSupport';
 import {withBankPollLease,normalizedBankAccount} from './bankPollLease';
 import {recoverFioDelta,type FioDeltaInput} from './fioDeltaRecovery';
@@ -55,11 +56,60 @@ describe('durable Fio delta recovery protocol',()=>{
     expect(fetch.mock.calls[0]![0]).toContain('/set-last-date/');expect(fetch.mock.calls[0]![0]).toBe(fetch.mock.calls[1]![0]);
     expect(sqlite.prepare('SELECT last_success_at FROM fio_poll_cursors').get()).toEqual({last_success_at:null});
   });
+  it('repairs an initialized no-ID reset using the oldest covered alias, retrying a lost response before /last',async()=>{
+    const {sqlite,run,unlock}=await fixture(0);
+    sqlite.exec(`UPDATE fio_poll_cursors SET initialized=1,bootstrap_from_date=date('now','-93 days'),last_success_at=datetime('now');
+      UPDATE bank_accounts SET api_reconciled_through=date('now',CASE id WHEN 1 THEN '-1 day' ELSE '-90 days' END);
+      INSERT INTO bank_recovery_batches(id,bank_account_id,from_date,to_date,state,poll_kind,credential_hash,credential_generation,recovery_stage)
+      VALUES('stuck',1,date('now','-93 days'),date('now','-1 day'),'fetching','last','hash','generation','resetting')`);
+    const fetch=vi.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce(new Response('')).mockResolvedValueOnce(response());
+    vi.stubGlobal('fetch',fetch);
+    await expect(run()).rejects.toThrow('timeout');
+    expect(sqlite.prepare('SELECT bootstrap_from_date FROM fio_poll_cursors').get()).toEqual({bootstrap_from_date:fioHistoryDateDaysAgo(93)});
+    expect(sqlite.prepare('SELECT recovery_stage,from_date FROM bank_recovery_batches').get()).toEqual({recovery_stage:'resetting',from_date:fioHistoryDateDaysAgo(89)});
+    unlock();expect((await run()).deferred).toBe(true);
+    expect(fetch.mock.calls[0]![0]).toContain('/set-last-date/synthetic-token/'+fioHistoryDateDaysAgo(89)+'/');
+    expect(fetch.mock.calls[1]![0]).toBe(fetch.mock.calls[0]![0]);
+    unlock();expect((await run()).inserted).toBe(1);
+    expect(fetch.mock.calls[2]![0]).toContain('/last/');
+  });
+  it.each(['new','ready','fetching','ready_after_date_reset'])('renews an expired %s intent before /last or ID reset and retires stale proof',async stage=>{
+    const {sqlite,run,unlock}=await fixture();
+    sqlite.exec(`UPDATE fio_poll_cursors SET bootstrap_from_date=date('now','-90 days'),last_success_at=datetime('now');
+      UPDATE bank_accounts SET api_reconciled_through=date('now','-1 day')`);
+    if(stage!=='new') sqlite.prepare(`INSERT INTO bank_recovery_batches(id,bank_account_id,from_date,to_date,state,poll_kind,credential_hash,credential_generation,recovery_stage,cursor_before)
+      VALUES('pending',1,date('now','-90 days'),date('now'),'fetching','last','hash','generation',?,'100')`).run(stage);
+    const fetch=vi.fn().mockResolvedValueOnce(new Response('')).mockResolvedValueOnce(response([],'100',null));vi.stubGlobal('fetch',fetch);
+    expect((await run()).deferred).toBe(true);
+    expect(fetch.mock.calls[0]![0]).toContain('/set-last-date/synthetic-token/'+fioHistoryDateDaysAgo(4)+'/');
+    unlock();await run();
+    expect(sqlite.prepare('SELECT last_committed_movement_id,bootstrap_from_date FROM fio_poll_cursors').get())
+      .toEqual({last_committed_movement_id:null,bootstrap_from_date:fioHistoryDateDaysAgo(4)});
+  });
+  it.each(["api_reconciled_through=NULL","api_reconciled_through=date('now','-91 days')","api_backfill_done=0",
+    "api_token_hash='different'","api_reconciled_through='invalid'"])('blocks an unproven alias without a bank request (%s)',async change=>{
+    const {sqlite,run}=await fixture();
+    sqlite.exec(`UPDATE fio_poll_cursors SET bootstrap_from_date=date('now','-93 days');
+      UPDATE bank_accounts SET api_reconciled_through=date('now'); UPDATE bank_accounts SET ${change} WHERE id=2`);
+    const fetch=vi.fn();vi.stubGlobal('fetch',fetch);
+    await expect(run()).rejects.toThrow('recovery_window_requires_bank_unlock');
+    expect(fetch).not.toHaveBeenCalled();
+    expect(sqlite.prepare('SELECT last_committed_movement_id FROM fio_poll_cursors').get()).toEqual({last_committed_movement_id:'100'});
+  });
+  it('leaves a reset retryable if a credential rotates during the bank call',async()=>{
+    const {sqlite,run}=await fixture();
+    sqlite.exec("UPDATE fio_poll_cursors SET bootstrap_from_date=date('now','-93 days'); UPDATE bank_accounts SET api_reconciled_through=date('now')");
+    vi.stubGlobal('fetch',vi.fn(async()=>{sqlite.exec('UPDATE bank_accounts SET api_credential_generation=1 WHERE id=2');return new Response('');}));
+    await expect(run()).rejects.toThrow('bank_poll_lease_lost');
+    expect(sqlite.prepare('SELECT recovery_stage,cursor_before FROM bank_recovery_batches').get()).toEqual({recovery_stage:'resetting',cursor_before:null});
+    expect(sqlite.prepare('SELECT bootstrap_from_date FROM fio_poll_cursors').get()).toEqual({bootstrap_from_date:fioHistoryDateDaysAgo(93)});
+  });
   it('finishes a partially imported spool without another bank request',async()=>{
     const {db,sqlite,run,imports,unlock}=await fixture();const fetch=vi.fn().mockResolvedValue(response());vi.stubGlobal('fetch',fetch);
     await expect(run(async statement=>{
       await insertTransaction(db,{bank_account_id:1,payload:mapFioTransaction(statement.transactions[0]!)!});throw new Error('D1 outage');
     })).rejects.toThrow('D1 outage');
+    sqlite.exec("UPDATE fio_poll_cursors SET bootstrap_from_date=date('now','-93 days')");
     unlock();expect(await run(imports)).toEqual({inserted:0,skipped:1,deferred:false});expect(fetch).toHaveBeenCalledTimes(1);
     expect(sqlite.prepare('SELECT COUNT(*) AS n FROM transactions').get()).toEqual({n:2});
   });

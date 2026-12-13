@@ -51,7 +51,8 @@ using that token can advance it. A relay must support `transactions`, `periods`,
 | Normal polling | Fetch new movements through `/last` |
 | Daily reconciliation | Check three overlapping days through `/periods` |
 | Saved response with unfinished import | Resume it without another bank request |
-| Lost response | Reset to a proven committed movement ID or stored bootstrap date |
+| Lost response | Reset to a proven movement ID or date within the Fio history window |
+| Expired or missing cursor date | Reset to a recent date only when every active alias has reconciled the excluded days |
 
 Each invocation performs at most one bank operation. Every valid active alias
 receives the batch before its checkpoint commits. Up to 12 active aliases per
@@ -59,7 +60,11 @@ token and physical account are supported; larger groups fail explicitly.
 
 Credential changes invalidate in-flight writes. Unexpected receiving accounts,
 changed facts, invalid movements and unexplained cursors leave the batch open.
-Long unresolved gaps require authorized bank-history access.
+BankSync limits automated history requests to today and the preceding 89 UTC
+dates. An expired request with a saved response finishes from that response.
+An expired request without one can move forward only across reconciled days.
+BankSync reports `recovery_window_requires_bank_unlock` for an unresolved gap
+outside the limit and preserves its recovery intent for investigation.
 
 After a token replacement, a successfully committed history import also retires
 empty `/periods` attempts under an unused old token when its full date range is
