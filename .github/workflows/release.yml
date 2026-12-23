@@ -31,7 +31,7 @@ jobs:
           version: 11.24.0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 22.14.0
+          node-version: 22.23.2
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
       - name: Install the minimum trusted-publishing npm CLI
